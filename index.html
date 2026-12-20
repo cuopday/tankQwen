@@ -1,0 +1,662 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Marathon Rush — Đua marathon 3D</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; font-family: Arial, Helvetica, sans-serif; }
+  canvas { display: block; }
+
+  #hud { position: fixed; inset: 0; pointer-events: none; color: #fff; text-shadow: 0 1px 3px rgba(0,0,0,.6); }
+  #hud.hidden, .hidden { display: none !important; }
+
+  #hud-top-left { position: absolute; top: 16px; left: 16px; font-size: 20px; line-height: 1.5; }
+  #rank { font-weight: bold; font-size: 24px; }
+  #hud-top-right { position: absolute; top: 16px; right: 16px; text-align: right; font-size: 20px; line-height: 1.5; }
+  #speed { font-weight: bold; font-size: 24px; }
+
+  #stamina-wrap { position: absolute; left: 16px; bottom: 16px; width: 220px; height: 18px;
+    background: rgba(0,0,0,.45); border: 2px solid rgba(255,255,255,.8); border-radius: 10px; overflow: hidden; }
+  #stamina-bar { height: 100%; width: 100%; background: #2a9d8f; transition: width .1s linear; }
+  #stamina-label { position: absolute; left: 16px; bottom: 40px; font-size: 14px; }
+
+  #message { position: absolute; top: 30%; width: 100%; text-align: center;
+    font-size: 96px; font-weight: bold; color: #fff; text-shadow: 0 4px 12px rgba(0,0,0,.5); }
+
+  .screen { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; background: rgba(10, 20, 35, .82); color: #fff; text-align: center; padding: 24px; }
+  .screen h1 { font-size: 52px; letter-spacing: 4px; margin-bottom: 12px; color: #ffd166; }
+  .screen p, .screen li { font-size: 18px; line-height: 1.6; }
+  .screen ul { list-style: none; margin: 16px 0; }
+  .screen button { margin-top: 20px; font-size: 24px; font-weight: bold; padding: 14px 48px;
+    border: none; border-radius: 12px; background: #e63946; color: #fff; cursor: pointer; }
+  .screen button:hover { background: #f1505c; }
+  #results { margin-top: 12px; font-size: 22px; line-height: 1.8; }
+  #results .me { color: #ffd166; font-weight: bold; }
+
+  #touch-controls { display: none; position: fixed; inset: 0; pointer-events: none; }
+  #touch-controls button { position: absolute; bottom: 24px; width: 72px; height: 72px; border-radius: 50%;
+    border: 2px solid rgba(255,255,255,.7); background: rgba(0,0,0,.35); color: #fff; font-size: 28px;
+    pointer-events: auto; touch-action: none; user-select: none; }
+  #touch-left { left: 24px; }
+  #touch-right { left: 112px; }
+  #touch-jump { right: 24px; bottom: 112px !important; }
+  #touch-sprint { right: 112px; }
+  @media (pointer: coarse) { #touch-controls { display: block; } }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+
+<div id="hud" class="hidden">
+  <div id="hud-top-left">
+    <div id="rank">Hạng: –/6</div>
+    <div id="time">00:00.0</div>
+    <div id="distance">0 / 2000 m</div>
+  </div>
+  <div id="hud-top-right">
+    <div id="speed">0 km/h</div>
+  </div>
+  <div id="stamina-label">STAMINA (Shift để tăng tốc)</div>
+  <div id="stamina-wrap"><div id="stamina-bar"></div></div>
+  <div id="message"></div>
+</div>
+
+<div id="start-screen" class="screen">
+  <h1>MARATHON RUSH</h1>
+  <p>Đua nước rút marathon 2000m cùng 5 vận động viên khác!</p>
+  <ul>
+    <li>← / → hoặc A / D: đổi làn</li>
+    <li>Space / ↑: nhảy qua chướng ngại vật</li>
+    <li>Shift (giữ): tăng tốc — hao stamina</li>
+    <li>Tránh hàng rào chắn làn, nhảy qua hurdle và cọc tiêu</li>
+  </ul>
+  <button id="start-btn">Bắt đầu</button>
+</div>
+
+<div id="finish-screen" class="screen hidden">
+  <h1 id="finish-title">Đã về đích!</h1>
+  <div id="results"></div>
+  <button id="restart-btn">Chạy lại</button>
+</div>
+
+<div id="touch-controls">
+  <button id="touch-left">◀</button>
+  <button id="touch-right">▶</button>
+  <button id="touch-jump">⤒</button>
+  <button id="touch-sprint">⚡</button>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- Constants ----------
+const TOTAL_DISTANCE = 2000;
+const TRACK_WIDTH = 12;
+const LANES = [-4, 0, 4];
+const PLAYER_BASE_SPEED = 20;
+const SPRINT_BOOST = 12;
+const JUMP_VELOCITY = 7.5;
+const GRAVITY = 20;
+const MAX_STAMINA = 100;
+const STAMINA_DRAIN = 22;
+const STAMINA_REGEN = 16;
+
+// ---------- Seeded RNG (deterministic track) ----------
+function mulberry32(seed) {
+  return function () {
+    seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rand = mulberry32(1337);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+// ---------- Renderer / Scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const SKY_COLOR = 0x9ecfff;
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(SKY_COLOR);
+scene.fog = new THREE.Fog(SKY_COLOR, 70, 240);
+
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 600);
+camera.position.set(0, 4.5, -9);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 0.9));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+sun.shadow.camera.left = -30;
+sun.shadow.camera.right = 30;
+sun.shadow.camera.top = 30;
+sun.shadow.camera.bottom = -30;
+sun.shadow.camera.near = 1;
+sun.shadow.camera.far = 140;
+sun.shadow.bias = -0.0004;
+scene.add(sun);
+scene.add(sun.target);
+
+// ---------- Texture helpers ----------
+function canvasTexture(w, h, draw) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+const trackLength = TOTAL_DISTANCE + 120;
+const trackTex = canvasTexture(256, 256, (ctx, w, h) => {
+  ctx.fillStyle = '#40464d';
+  ctx.fillRect(0, 0, w, h);
+  for (let i = 0; i < 2200; i++) {
+    const g = 55 + Math.floor(rand() * 30);
+    ctx.fillStyle = `rgb(${g},${g + 3},${g + 6})`;
+    ctx.fillRect(rand() * w, rand() * h, 2, 2);
+  }
+  ctx.fillStyle = '#e8e8e8';
+  for (const u of [1 / 3, 2 / 3]) {
+    for (let y = 0; y < h; y += 128) ctx.fillRect(u * w - 2, y, 4, 64);
+  }
+  ctx.fillRect(6, 0, 4, h);
+  ctx.fillRect(w - 10, 0, 4, h);
+});
+trackTex.wrapS = trackTex.wrapT = THREE.RepeatWrapping;
+trackTex.repeat.set(1, trackLength / 8);
+trackTex.anisotropy = 4;
+
+const track = new THREE.Mesh(
+  new THREE.PlaneGeometry(TRACK_WIDTH, trackLength),
+  new THREE.MeshStandardMaterial({ map: trackTex, roughness: 0.95 })
+);
+track.rotation.x = -Math.PI / 2;
+track.position.z = trackLength / 2 - 60;
+track.receiveShadow = true;
+scene.add(track);
+
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(700, trackLength + 400),
+  new THREE.MeshStandardMaterial({ color: 0x4c7a3f })
+);
+ground.rotation.x = -Math.PI / 2;
+ground.position.set(0, -0.02, trackLength / 2);
+scene.add(ground);
+
+// ---------- Finish line ----------
+const finishTex = canvasTexture(128, 32, (ctx, w, h) => {
+  const s = 16;
+  for (let y = 0; y < h; y += s) {
+    for (let x = 0; x < w; x += s) {
+      ctx.fillStyle = ((x / s + y / s) % 2 === 0) ? '#ffffff' : '#111111';
+      ctx.fillRect(x, y, s, s);
+    }
+  }
+});
+const finishLine = new THREE.Mesh(
+  new THREE.PlaneGeometry(TRACK_WIDTH, 2),
+  new THREE.MeshStandardMaterial({ map: finishTex })
+);
+finishLine.rotation.x = -Math.PI / 2;
+finishLine.position.set(0, 0.02, TOTAL_DISTANCE);
+scene.add(finishLine);
+
+const bannerTex = canvasTexture(512, 128, (ctx, w, h) => {
+  ctx.fillStyle = '#b00020';
+  ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 72px Arial';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('FINISH', w / 2, h / 2);
+});
+const banner = new THREE.Mesh(
+  new THREE.PlaneGeometry(10, 2.5),
+  new THREE.MeshStandardMaterial({ map: bannerTex, side: THREE.DoubleSide })
+);
+banner.position.set(0, 4.5, TOTAL_DISTANCE);
+scene.add(banner);
+const postMat = new THREE.MeshStandardMaterial({ color: 0xcccccc });
+for (const x of [-5.5, 5.5]) {
+  const post = new THREE.Mesh(new THREE.BoxGeometry(0.3, 5, 0.3), postMat);
+  post.position.set(x, 2.5, TOTAL_DISTANCE);
+  scene.add(post);
+}
+
+// ---------- Roadside props ----------
+function addTree(x, z) {
+  const g = new THREE.Group();
+  const trunk = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.25, 0.35, 2, 6),
+    new THREE.MeshStandardMaterial({ color: 0x6b4226 })
+  );
+  trunk.position.y = 1;
+  const foliage = new THREE.Mesh(
+    new THREE.ConeGeometry(1.6, 3.5, 8),
+    new THREE.MeshStandardMaterial({ color: new THREE.Color().setHSL(0.3 + rand() * 0.1, 0.5, 0.3) })
+  );
+  foliage.position.y = 3.4;
+  g.add(trunk, foliage);
+  g.position.set(x, 0, z);
+  scene.add(g);
+}
+function addBuilding(x, z) {
+  const hgt = 6 + rand() * 16;
+  const b = new THREE.Mesh(
+    new THREE.BoxGeometry(4 + rand() * 4, hgt, 4 + rand() * 4),
+    new THREE.MeshStandardMaterial({ color: new THREE.Color().setHSL(0.58, 0.15, 0.45 + rand() * 0.25) })
+  );
+  b.position.set(x, hgt / 2, z);
+  scene.add(b);
+}
+function addRock(x, z) {
+  const s = 0.6 + rand() * 1.4;
+  const r = new THREE.Mesh(
+    new THREE.DodecahedronGeometry(s, 0),
+    new THREE.MeshStandardMaterial({ color: 0x8a8a8a, flatShading: true })
+  );
+  r.position.set(x, s * 0.5, z);
+  scene.add(r);
+}
+for (let i = 0; i < 160; i++) {
+  const side = rand() < 0.5 ? -1 : 1;
+  const x = side * (TRACK_WIDTH / 2 + 4 + rand() * 25);
+  const z = rand() * trackLength;
+  const r = rand();
+  if (r < 0.5) addTree(x, z);
+  else if (r < 0.8) addBuilding(x, z);
+  else addRock(x, z);
+}
+
+// Clouds
+for (let i = 0; i < 12; i++) {
+  const cloud = new THREE.Mesh(
+    new THREE.BoxGeometry(10 + rand() * 14, 2, 5),
+    new THREE.MeshStandardMaterial({ color: 0xffffff })
+  );
+  cloud.position.set((rand() - 0.5) * 200, 38 + rand() * 12, rand() * trackLength);
+  scene.add(cloud);
+}
+
+// ---------- Obstacles ----------
+const stripeTex = canvasTexture(128, 32, (ctx, w, h) => {
+  ctx.fillStyle = '#f4f4f4';
+  ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = '#e63946';
+  for (let x = -h; x < w + h; x += 32) {
+    ctx.beginPath();
+    ctx.moveTo(x, 0); ctx.lineTo(x + 16, 0);
+    ctx.lineTo(x + 16 + h, h); ctx.lineTo(x + h, h);
+    ctx.closePath(); ctx.fill();
+  }
+});
+
+const obstacles = [];
+function addObstacle(x, z, type) {
+  const g = new THREE.Group();
+  let width = 3.2, jumpable = false, clearHeight = 0;
+  if (type === 'hurdle') {
+    const mat = new THREE.MeshStandardMaterial({ color: 0xe63946 });
+    const white = new THREE.MeshStandardMaterial({ color: 0xffffff });
+    for (const px of [-1.5, 1.5]) {
+      const post = new THREE.Mesh(new THREE.BoxGeometry(0.15, 1, 0.15), mat);
+      post.position.set(px, 0.5, 0);
+      g.add(post);
+    }
+    const bar = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.3, 0.12), white);
+    bar.position.y = 0.85;
+    const bar2 = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.15, 0.12), mat);
+    bar2.position.y = 0.45;
+    g.add(bar, bar2);
+    jumpable = true;
+    clearHeight = 0.7;
+  } else if (type === 'cones') {
+    const coneMat = new THREE.MeshStandardMaterial({ color: 0xf77f00 });
+    for (const px of [-1.2, 0, 1.2]) {
+      const cone = new THREE.Mesh(new THREE.ConeGeometry(0.35, 0.8, 12), coneMat);
+      cone.position.set(px, 0.4, 0);
+      const base = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.08, 0.6), coneMat);
+      base.position.set(px, 0.04, 0);
+      g.add(cone, base);
+    }
+    width = 3.0;
+    jumpable = true;
+    clearHeight = 0.5;
+  } else {
+    const barrier = new THREE.Mesh(
+      new THREE.BoxGeometry(3.4, 1.6, 0.25),
+      new THREE.MeshStandardMaterial({ map: stripeTex })
+    );
+    barrier.position.y = 0.8;
+    g.add(barrier);
+    width = 3.4;
+  }
+  g.position.set(x, 0, z);
+  g.traverse(o => { if (o.isMesh) o.castShadow = true; });
+  scene.add(g);
+  obstacles.push({ x, z, width, jumpable, clearHeight, evaluated: false });
+}
+(function generateObstacles() {
+  let z = 60;
+  while (z < TOTAL_DISTANCE - 40) {
+    z += 22 + rand() * 18;
+    const order = [0, 1, 2];
+    for (let i = order.length - 1; i > 0; i--) {
+      const j = Math.floor(rand() * (i + 1));
+      [order[i], order[j]] = [order[j], order[i]];
+    }
+    const blockedCount = rand() < 0.35 ? 2 : 1;
+    for (let i = 0; i < blockedCount; i++) {
+      const r = rand();
+      const type = r < 0.4 ? 'hurdle' : (r < 0.7 ? 'cones' : 'barrier');
+      addObstacle(LANES[order[i]], z + (rand() - 0.5) * 2, type);
+    }
+  }
+})();
+
+// ---------- Runners ----------
+function createRunner(bodyColor) {
+  const g = new THREE.Group();
+  const bodyMat = new THREE.MeshStandardMaterial({ color: bodyColor });
+  const skinMat = new THREE.MeshStandardMaterial({ color: 0xf1c27d });
+  const shortMat = new THREE.MeshStandardMaterial({ color: 0x222831 });
+
+  const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.32, 0.55, 4, 8), bodyMat);
+  torso.position.y = 1.15;
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.22, 16, 16), skinMat);
+  head.position.y = 1.85;
+  const hips = new THREE.Mesh(new THREE.CapsuleGeometry(0.28, 0.15, 4, 8), shortMat);
+  hips.position.y = 0.82;
+  g.add(torso, head, hips);
+
+  function makeLimb(radius, length, mat, x, y) {
+    const pivot = new THREE.Group();
+    pivot.position.set(x, y, 0);
+    const mesh = new THREE.Mesh(new THREE.CapsuleGeometry(radius, length, 4, 8), mat);
+    mesh.position.y = -length / 2;
+    pivot.add(mesh);
+    g.add(pivot);
+    return pivot;
+  }
+  const leftLeg = makeLimb(0.12, 0.55, shortMat, -0.16, 0.8);
+  const rightLeg = makeLimb(0.12, 0.55, shortMat, 0.16, 0.8);
+  const leftArm = makeLimb(0.09, 0.45, skinMat, -0.45, 1.45);
+  const rightArm = makeLimb(0.09, 0.45, skinMat, 0.45, 1.45);
+
+  g.traverse(o => { if (o.isMesh) o.castShadow = true; });
+  scene.add(g);
+  return { group: g, leftLeg, rightLeg, leftArm, rightArm, animT: rand() * 10 };
+}
+
+function animateRunner(r, speed, dt, moving) {
+  const stride = moving ? speed * 0.45 + 4 : 2;
+  r.animT += dt * stride;
+  const s = Math.sin(r.animT);
+  const amp = moving ? 0.9 : 0.15;
+  r.leftLeg.rotation.x = s * amp;
+  r.rightLeg.rotation.x = -s * amp;
+  r.leftArm.rotation.x = -s * amp * 0.75;
+  r.rightArm.rotation.x = s * amp * 0.75;
+}
+
+const player = {
+  runner: createRunner(0xe63946),
+  x: 0, y: 0, vy: 0, z: 0, prevZ: 0,
+  speed: 0, stamina: MAX_STAMINA, stumble: 0,
+};
+
+const AI_DEFS = [
+  { name: 'Minh', color: 0x457b9d },
+  { name: 'Lan', color: 0x2a9d8f },
+  { name: 'Nam', color: 0xe9c46a },
+  { name: 'Hùng', color: 0x9b5de5 },
+  { name: 'An', color: 0xf77f00 },
+];
+const ais = AI_DEFS.map((def, i) => ({
+  name: def.name,
+  runner: createRunner(def.color),
+  baseX: LANES[i % 3],
+  x: LANES[i % 3],
+  z: -1.5 - i * 1.2,
+  baseSpeed: 20.5 + rand() * 4,
+  speed: 20.5 + rand() * 4,
+  phase: rand() * 10,
+  finishTime: null,
+}));
+
+// ---------- Input ----------
+const keys = {};
+const touch = { left: false, right: false, sprint: false };
+window.addEventListener('keydown', e => {
+  if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space'].includes(e.code)) e.preventDefault();
+  keys[e.code] = true;
+  if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') tryJump();
+  if (e.code === 'KeyR' && state === 'finished') resetGame();
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+
+function tryJump() {
+  if (state === 'running' && player.y <= 0.01) player.vy = JUMP_VELOCITY;
+}
+function bindTouch(id, on, off) {
+  const el = document.getElementById(id);
+  el.addEventListener('pointerdown', e => { e.preventDefault(); on(); });
+  el.addEventListener('pointerup', off);
+  el.addEventListener('pointercancel', off);
+  el.addEventListener('pointerleave', off);
+}
+bindTouch('touch-left', () => touch.left = true, () => touch.left = false);
+bindTouch('touch-right', () => touch.right = true, () => touch.right = false);
+bindTouch('touch-sprint', () => touch.sprint = true, () => touch.sprint = false);
+bindTouch('touch-jump', () => tryJump(), () => {});
+
+// ---------- Game state ----------
+const hud = document.getElementById('hud');
+const startScreen = document.getElementById('start-screen');
+const finishScreen = document.getElementById('finish-screen');
+const messageEl = document.getElementById('message');
+const rankEl = document.getElementById('rank');
+const timeEl = document.getElementById('time');
+const distanceEl = document.getElementById('distance');
+const speedEl = document.getElementById('speed');
+const staminaBar = document.getElementById('stamina-bar');
+
+let state = 'menu'; // menu | countdown | running | finished
+let countdown = 0;
+let raceTime = 0;
+let messageTimer = 0;
+
+function showToast(text, duration = 1.2) {
+  messageEl.textContent = text;
+  messageEl.style.fontSize = '48px';
+  messageTimer = duration;
+}
+
+function resetGame() {
+  player.x = 0; player.y = 0; player.vy = 0;
+  player.z = 0; player.prevZ = 0;
+  player.speed = 0; player.stamina = MAX_STAMINA; player.stumble = 0;
+  ais.forEach((ai, i) => {
+    ai.z = -1.5 - i * 1.2;
+    ai.x = ai.baseX;
+    ai.speed = ai.baseSpeed;
+    ai.finishTime = null;
+  });
+  obstacles.forEach(o => o.evaluated = false);
+  raceTime = 0;
+  camera.position.set(0, 4.5, -9);
+  finishScreen.classList.add('hidden');
+  startScreen.classList.add('hidden');
+  hud.classList.remove('hidden');
+  state = 'countdown';
+  countdown = 3.0;
+  messageEl.style.fontSize = '96px';
+}
+
+document.getElementById('start-btn').addEventListener('click', resetGame);
+document.getElementById('restart-btn').addEventListener('click', resetGame);
+
+function updatePlayer(dt) {
+  const left = keys.ArrowLeft || keys.KeyA || touch.left;
+  const right = keys.ArrowRight || keys.KeyD || touch.right;
+  const wantSprint = (keys.ShiftLeft || keys.ShiftRight || touch.sprint) && player.stamina > 0 && player.stumble <= 0;
+
+  const move = (right ? 1 : 0) - (left ? 1 : 0);
+  player.x = clamp(player.x + move * 7 * dt, -TRACK_WIDTH / 2 + 0.6, TRACK_WIDTH / 2 - 0.6);
+
+  if (wantSprint) player.stamina = Math.max(0, player.stamina - STAMINA_DRAIN * dt);
+  else player.stamina = Math.min(MAX_STAMINA, player.stamina + STAMINA_REGEN * dt);
+
+  let target = PLAYER_BASE_SPEED + (wantSprint ? SPRINT_BOOST : 0);
+  if (player.stumble > 0) {
+    player.stumble -= dt;
+    target = PLAYER_BASE_SPEED * 0.35;
+  }
+  player.speed += (target - player.speed) * Math.min(1, dt * 3);
+
+  player.prevZ = player.z;
+  player.z += player.speed * dt;
+
+  if (player.y > 0 || player.vy > 0) {
+    player.vy -= GRAVITY * dt;
+    player.y += player.vy * dt;
+    if (player.y <= 0) { player.y = 0; player.vy = 0; }
+  }
+
+  for (const o of obstacles) {
+    if (o.evaluated || o.z < player.prevZ - 2 || o.z > player.z + 2) continue;
+    if (player.prevZ < o.z && player.z >= o.z) {
+      o.evaluated = true;
+      const overlap = Math.abs(o.x - player.x) < o.width / 2 + 0.4;
+      const cleared = o.jumpable && player.y > o.clearHeight;
+      if (overlap && !cleared && player.stumble <= 0) {
+        player.stumble = 0.9;
+        player.speed *= 0.4;
+        showToast('Vấp ngã!');
+      }
+    }
+  }
+}
+
+function updateAI(dt, t) {
+  for (const ai of ais) {
+    const diff = player.z - ai.z;
+    const rubber = clamp(diff * 0.03, -2.5, 3.5);
+    const target = ai.baseSpeed + Math.sin(t * 0.6 + ai.phase) * 1.5 + rubber;
+    ai.speed += (target - ai.speed) * Math.min(1, dt * 2);
+    ai.z += ai.speed * dt;
+    ai.x = clamp(ai.baseX + Math.sin(t * 0.5 + ai.phase) * 1.2, -TRACK_WIDTH / 2 + 0.6, TRACK_WIDTH / 2 - 0.6);
+    if (ai.z >= TOTAL_DISTANCE && ai.finishTime === null) {
+      ai.finishTime = raceTime + (ai.z - TOTAL_DISTANCE) / Math.max(ai.speed, 1);
+    }
+  }
+}
+
+function finishGame() {
+  state = 'finished';
+  const results = [
+    { name: 'Bạn', time: raceTime, me: true },
+    ...ais.map(ai => ({
+      name: ai.name,
+      time: ai.finishTime ?? raceTime + Math.max(0, TOTAL_DISTANCE - ai.z) / Math.max(ai.speed, 1),
+    })),
+  ].sort((a, b) => a.time - b.time);
+  const myRank = results.findIndex(r => r.me) + 1;
+  document.getElementById('finish-title').textContent = `Bạn về đích hạng ${myRank}/${results.length}!`;
+  document.getElementById('results').innerHTML = results.map((r, i) =>
+    `<div class="${r.me ? 'me' : ''}">${i + 1}. ${r.name} — ${fmtTime(r.time)}</div>`
+  ).join('');
+  hud.classList.add('hidden');
+  finishScreen.classList.remove('hidden');
+}
+
+function fmtTime(t) {
+  const m = Math.floor(t / 60);
+  const s = t % 60;
+  return `${String(m).padStart(2, '0')}:${s.toFixed(1).padStart(4, '0')}`;
+}
+
+function updateVisuals(dt, t) {
+  const moving = state === 'running';
+  animateRunner(player.runner, player.speed, dt, moving);
+  player.runner.group.position.set(player.x, player.y + Math.abs(Math.cos(player.runner.animT)) * 0.06, player.z);
+  player.runner.group.rotation.x = moving ? 0.12 : 0;
+  for (const ai of ais) {
+    animateRunner(ai.runner, ai.speed, dt, moving);
+    ai.runner.group.position.set(ai.x, Math.abs(Math.cos(ai.runner.animT)) * 0.06, ai.z);
+    ai.runner.group.rotation.x = moving ? 0.12 : 0;
+  }
+}
+
+const camLook = new THREE.Vector3();
+function updateCamera(dt) {
+  const desired = new THREE.Vector3(player.x * 0.5, 4.5 + player.y * 0.4, player.z - 9);
+  camera.position.lerp(desired, 1 - Math.pow(0.001, dt));
+  camLook.set(player.x * 0.4, 1.4 + player.y * 0.5, player.z + 7);
+  camera.lookAt(camLook);
+  sun.position.set(player.x + 25, 45, player.z + 15);
+  sun.target.position.set(player.x, 0, player.z + 10);
+}
+
+function updateHUD() {
+  const rank = 1 + ais.filter(ai => ai.z > player.z).length;
+  rankEl.textContent = `Hạng: ${rank}/${ais.length + 1}`;
+  timeEl.textContent = fmtTime(raceTime);
+  distanceEl.textContent = `${Math.min(TOTAL_DISTANCE, Math.floor(player.z))} / ${TOTAL_DISTANCE} m`;
+  speedEl.textContent = `${Math.round(player.speed * 3.6)} km/h`;
+  staminaBar.style.width = `${player.stamina}%`;
+  staminaBar.style.background = player.stamina < 25 ? '#e63946' : '#2a9d8f';
+}
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ---------- Main loop ----------
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+
+  if (state === 'countdown') {
+    countdown -= dt;
+    messageEl.textContent = countdown > 0 ? String(Math.ceil(countdown)) : 'GO!';
+    if (countdown <= -0.7) {
+      state = 'running';
+      messageEl.textContent = '';
+    }
+  } else if (state === 'running') {
+    raceTime += dt;
+    updatePlayer(dt);
+    updateAI(dt, t);
+    if (player.z >= TOTAL_DISTANCE) finishGame();
+  }
+
+  if (messageTimer > 0) {
+    messageTimer -= dt;
+    if (messageTimer <= 0 && state === 'running') messageEl.textContent = '';
+  }
+
+  updateVisuals(dt, t);
+  updateCamera(dt);
+  if (state !== 'menu') updateHUD();
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
